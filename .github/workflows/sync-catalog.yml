@@ -1,0 +1,180 @@
+name: MGU catalogue sync
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mgu-catalog
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.scan.outputs.changed }}
+      candidates: ${{ steps.scan.outputs.candidates }}
+    steps:
+      - name: Verify versions, dependencies and checksums
+        id: scan
+        shell: bash
+        run: |
+          mkdir -p result
+          python3 - <<'PY'
+          import copy, hashlib, json, os, re, urllib.request, urllib.parse
+          from pathlib import Path
+          own=os.environ['GITHUB_REPOSITORY']
+          def get(url):
+              if not url.startswith('https://'): raise RuntimeError('HTTPS required')
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'BMW-F40-Catalog'}),timeout=90) as r:
+                  return r.read()
+          def doc(url): return json.loads(get(url))
+          def ver(v):
+              m=re.fullmatch(r'(\d+)\.(\d+)\.(\d+)',str(v))
+              if not m: raise ValueError('unsupported version '+str(v))
+              return tuple(map(int,m.groups()))
+          def valid_asset(c,source):
+              a=c['artifact'];u=urllib.parse.urlparse(a['url'])
+              if u.scheme!='https' or u.netloc!='github.com' or not u.path.startswith('/'+source+'/releases/download/'):
+                  raise ValueError('unexpected artifact source for '+c['id'])
+              if not re.fullmatch('[a-f0-9]{64}',a['sha256']) or not 0<a['size']<200*1024*1024:
+                  raise ValueError('invalid asset metadata')
+              b=get(a['url'])
+              if len(b)!=a['size'] or hashlib.sha256(b).hexdigest()!=a['sha256']: raise ValueError('artifact verification failed')
+          current=doc('https://github.com/'+own+'/releases/download/catalog/catalog.json')
+          assert current['schema']==2
+          Path('result/previous.json').write_text(json.dumps(current,ensure_ascii=False,indent=2)+'\n')
+          original={c['id']:c for c in current['components']}
+          updated=copy.deepcopy(original)
+          sources={
+            'robertnisipeanu/mgu-store': {'mgu-deploy','mgu-updater','mgu-python','mgu-uplink'},
+            'robertnisipeanu/idrive-apps': {'cluster-render','robertn_waze_cluster','waze-on-cluster'}
+          }
+          changed=[]
+          notes=[]
+          for source,allowed in sources.items():
+              cat=doc('https://github.com/'+source+'/releases/download/catalog/catalog.json')
+              assert cat['schema']==2
+              for c in cat['components']:
+                  i=c['id']
+                  if i not in allowed or i not in original: continue
+                  if ver(c['version'])<=ver(original[i]['version']):continue
+                  valid_asset(c,source)
+                  n=copy.deepcopy(c)
+                  for k in ('icon','iconSha256','highest'):n.pop(k,None)
+                  updated[i]=n
+                  changed.append(i+': '+original[i]['version']+' -> '+n['version'])
+          for c in updated.values():
+              for dep,minv in c.get('requires',{}).items():
+                  if dep not in updated or ver(updated[dep]['version'])<ver(minv):
+                      raise ValueError('dependency unresolved: '+c['id']+' requires '+dep+' '+minv)
+          raw='https://raw.githubusercontent.com/DarkMuse1/idrive7-apps-ru/main/'
+          speed=doc(raw+'third_party/andrug05-speedcam/app/app.json')
+          sid='aurelm_speed_camera_warning'
+          if ver(speed['version'])>ver(original[sid]['version']):
+              mt=doc(raw+'mgu-repo.json')
+              entry=next(x for x in mt['components'] if x['id']==sid)
+              req=entry['requires']
+              if all(k in updated and ver(updated[k]['version'])>=ver(v) for k,v in req.items()):
+                  name=sid+'@'+speed['version']+'.tgz'
+                  a={'name':name,'url':raw+'third_party/andrug05-speedcam/app/'+name,'size':speed['package']['size'],'sha256':speed['package']['sha256']}
+                  assert 0<a['size']<100*1024*1024 and re.fullmatch('[a-f0-9]{64}',a['sha256'])
+                  b=get(a['url']);assert len(b)==a['size'] and hashlib.sha256(b).hexdigest()==a['sha256']
+                  updated[sid].update(version=speed['version'],artifact=a,requires=req)
+                  changed.append(sid+': '+original[sid]['version']+' -> '+speed['version'])
+              else:notes.append('SpeedCAM: needs dependency review')
+          selected=['car_vitals','draggy','dyno','redline','dtc_scanner','service','ambient_config']
+          pending=[]
+          for app in selected:
+              src=doc(raw+'apps/'+app+'/app.json')
+              if ver(src['version'])>ver(original[app]['version']):pending.append(app)
+          for app in ('live_data','warmup'):
+              src=doc(raw+'apps/'+app+'/app.json')
+              own_id='live_data' if app=='live_data' else 'f40_warmup'
+              if ver(src['version'])>ver(original[own_id]['version']):notes.append(app+': upstream newer, keep our F40 build')
+          if changed:
+              out={'schema':2,'commit':hashlib.sha256(json.dumps(updated,sort_keys=True).encode()).hexdigest()[:40],'components':list(updated.values())}
+              Path('result/catalog.json').write_text(json.dumps(out,ensure_ascii=False,indent=2)+'\n')
+          else:Path('result/catalog.json').write_text(json.dumps(current,ensure_ascii=False,indent=2)+'\n')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              f.write('changed='+('true' if changed else 'false')+'\n')
+              f.write('candidates='+','.join(pending)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('### MGU check\n'+'\n'.join('- '+x for x in (changed or ['No released updates'])+notes+['RU candidates: '+(', '.join(pending) or 'none')])+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-catalog
+          path: result
+          retention-days: 7
+  publish:
+    needs: scan
+    if: needs.scan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-catalog
+          path: result
+      - name: Publish reviewed release catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release upload catalog --repo "$GITHUB_REPOSITORY" result/catalog.json --clobber; then
+            cp result/previous.json result/catalog.json
+            gh release upload catalog --repo "$GITHUB_REPOSITORY" result/catalog.json --clobber
+            exit 1
+          fi
+  russian-candidates:
+    needs: scan
+    if: needs.scan.outputs.candidates != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CANDIDATES: ${{ needs.scan.outputs.candidates }}
+    steps:
+      - name: Build new Russian candidates without BMW SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 -o upstream.tar.gz https://codeload.github.com/DarkMuse1/idrive7-apps-ru/tar.gz/refs/heads/main
+          tar xzf upstream.tar.gz
+          cd idrive7-apps-ru-main
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('kit/tools/build.py');s=p.read_text()
+          a="    if not preview_only and not all(os.path.isfile(os.path.join(SDK, name)) for name in ('index.js', 'package.json')):"
+          b="    shutil.copy(os.path.join(SDK, 'index.js'), os.path.join(src, 'node_modules', 'oap-sdk', 'index.js'))\n    shutil.copy(os.path.join(SDK, 'package.json'), os.path.join(src, 'node_modules', 'oap-sdk', 'package.json'))"
+          assert s.count(a)==s.count(b)==1, 'upstream build changed: review'
+          s=s.replace(a,a.replace('if not','if False and not',1)).replace(b,"    os.rmdir(os.path.join(src, 'node_modules', 'oap-sdk'))")
+          p.write_text(s)
+          PY
+          if [[ ",$CANDIDATES," == *,dtc_scanner,* ]]; then
+            for file in apps/dtc_scanner/dtc_db.pack kit/localization/diagnostic-full.ru.json kit/localization/diagnostic-full.zh-CN.json; do
+              [[ -f "$file" ]] || curl -fL --retry 2 "https://raw.githubusercontent.com/DarkMuse1/idrive7-apps-ru/main/$file" -o "$file"
+            done
+          fi
+          IFS=',' read -ra items <<< "$CANDIDATES"
+          for app in "${items[@]}"; do
+            case "$app" in car_vitals|draggy|dyno|redline|dtc_scanner|service|ambient_config) ;; *) exit 1;; esac
+            python3 tools/build_official_ru.py "$app" --language ru
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import tarfile,json
+          files=list(Path('dist').glob('*.tgz')); assert files
+          for p in files:
+              with tarfile.open(p) as t:
+                  n=t.getnames();assert not any('/oap-sdk/' in x for x in n)
+                  d=json.load(t.extractfile('package/package.json'))
+                  assert d['name']+'@'+d['version']+'.tgz'==p.name
+                  assert 'package/rhmiData/application.json' in n
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: russian-candidates-for-review
+          path: idrive7-apps-ru-main/dist/*.tgz
+          retention-days: 14
